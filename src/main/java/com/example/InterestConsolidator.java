@@ -71,7 +71,7 @@ public class InterestConsolidator {
         BigDecimal jointTds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.9";
+    static final String VERSION = "2.0";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -298,8 +298,23 @@ public class InterestConsolidator {
             for (String in : inputs) {
                 Path pf = Paths.get(in).resolve("passwords.txt");
                 if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(pf)) loadPasswordFile(pf);
-                Path af = Paths.get(in).resolve("holder-aliases.txt");
-                if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(af)) loadAliasFile(af);
+                Path dirIn = Paths.get(in);
+                if (Files.isDirectory(dirIn)) {
+                    // any .txt file with "alias" in its name (holder-aliases.txt, holder-aliases.txt.txt, ...)
+                    List<Path> aliasCandidates = new ArrayList<>();
+                    try (Stream<Path> listing = Files.list(dirIn)) {
+                        listing.filter(f -> Files.isRegularFile(f)
+                                        && f.getFileName().toString().toLowerCase().contains("alias")
+                                        && f.getFileName().toString().toLowerCase().endsWith(".txt"))
+                                .sorted().forEach(aliasCandidates::add);
+                    }
+                    for (Path f : aliasCandidates) loadAliasFile(f);
+                    if (aliasCandidates.isEmpty() && aliasFiles.isEmpty()) {
+                        System.out.println("No alias file (holder-aliases.txt) found in "
+                                + dirIn.toAbsolutePath() + " - optional, only needed if one person is spelled "
+                                + "differently in different banks.");
+                    }
+                }
             }
 
             List<Path> pdfs = collectPdfs(inputs);
