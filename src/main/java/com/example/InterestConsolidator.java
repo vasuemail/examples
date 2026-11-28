@@ -2,6 +2,7 @@ package com.example;
 
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
@@ -35,7 +36,7 @@ public class InterestConsolidator {
 
     // "Account holder name: John Doe"  (tolerates line breaks inside the label)
     private static final Pattern HOLDER = Pattern.compile(
-            "Account\\s+holder\\s+name\\s*:\\s*([^\\r\\n]*)(?:\\R\\s*([^\\r\\n]+))?",
+            "Account\\s*holder'?s?\\s*name\\s*[:\\-\\u2013]?\\s*([^\\r\\n]*)(?:\\R\\s*([^\\r\\n]+))?",
             Pattern.CASE_INSENSITIVE);
 
     // <account no> <interest> <tds>   e.g.  "50100123456789  1,234.50  123.00"
@@ -63,7 +64,7 @@ public class InterestConsolidator {
         BigDecimal tds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.1";
+    static final String VERSION = "1.4";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -74,6 +75,112 @@ public class InterestConsolidator {
             a.write(buf, off, len); b.write(buf, off, len);
         }
         @Override public void flush() throws IOException { a.flush(); b.flush(); }
+    }
+
+    // ---------- PDF passwords ----------
+
+    /** Candidate passwords, most recently successful first. */
+    static final List<String> passwords = new ArrayList<>();
+    /** Per-file passwords from "name.pdf=password" lines (key = lower-case file name). */
+    static final Map<String, String> filePasswords = new HashMap<>();
+    static boolean forceDialog = false;
+
+    /**
+     * Password file format - one entry per line:
+     *   somepassword                 (tried on every protected PDF)
+     *   statement1.pdf=somepassword  (used only for that file)
+     *   # comment lines and blank lines are ignored
+     */
+    static void loadPasswordFile(Path f) throws IOException {
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.nio.charset.CharacterCodingException e) {
+            lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.ISO_8859_1);
+        }
+        int n = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            String t = lines.get(i);
+            if (i == 0 && t.startsWith("\uFEFF")) t = t.substring(1);
+            if (t.trim().isEmpty() || t.trim().startsWith("#")) continue;
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().toLowerCase().endsWith(".pdf")) {
+                filePasswords.put(t.substring(0, eq).trim().toLowerCase(), t.substring(eq + 1));
+            } else {
+                passwords.add(t);
+            }
+            n++;
+        }
+        System.out.println("Loaded " + n + " password entr" + (n == 1 ? "y" : "ies") + " from " + f);
+    }
+
+    private static void rememberPassword(String pw) {
+        passwords.remove(pw);
+        passwords.add(0, pw);
+    }
+
+    /** Opens a PDF, trying: no password, per-file password, known passwords, then asking the user. */
+    static PDDocument openPdf(Path pdf) throws IOException {
+        File f = pdf.toFile();
+        try {
+            return Loader.loadPDF(f);
+        } catch (InvalidPasswordException e) {
+            // password needed - fall through
+        }
+
+        List<String> tries = new ArrayList<>();
+        String mapped = filePasswords.get(pdf.getFileName().toString().toLowerCase());
+        if (mapped != null) tries.add(mapped);
+        tries.addAll(passwords);
+        for (String pw : tries) {
+            try {
+                PDDocument d = Loader.loadPDF(f, pw);
+                rememberPassword(pw);
+                return d;
+            } catch (InvalidPasswordException e) {
+                // try next
+            }
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            String pw = promptPassword(pdf.getFileName().toString(), attempt);
+            if (pw == null) break;
+            try {
+                PDDocument d = Loader.loadPDF(f, pw);
+                rememberPassword(pw);
+                return d;
+            } catch (InvalidPasswordException e) {
+                System.err.println("Wrong password for " + pdf.getFileName());
+            }
+        }
+        throw new InvalidPasswordException("No valid password for " + pdf.getFileName());
+    }
+
+    private static String promptPassword(String fileName, int attempt) {
+        String msg = "Password for " + fileName + (attempt > 0 ? "  (previous attempt was wrong)" : "") + ":";
+        boolean dialog = forceDialog || (System.console() == null && !GraphicsEnvironment.isHeadless());
+        if (dialog) {
+            JPasswordField pf = new JPasswordField(20);
+            int r = JOptionPane.showConfirmDialog(null, new Object[]{msg, pf},
+                    "PDF password required (Cancel = skip this file)",
+                    JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+            return r == JOptionPane.OK_OPTION ? new String(pf.getPassword()) : null;
+        }
+        java.io.Console c = System.console();
+        if (c != null) {
+            char[] pw = c.readPassword("%s (leave blank to skip) ", msg);
+            return (pw == null || pw.length == 0) ? null : new String(pw);
+        }
+        return null;
+    }
+
+    /** Hide password values when echoing the command line. */
+    private static String maskArgs(String[] args) {
+        String[] copy = args.clone();
+        for (int i = 0; i < copy.length - 1; i++) {
+            if (copy[i].equals("--password") || copy[i].equals("-p")) copy[i + 1] = "****";
+        }
+        return Arrays.toString(copy);
     }
 
     public static void main(String[] args) throws Exception {
@@ -98,19 +205,44 @@ public class InterestConsolidator {
         boolean ok = true;
         String output = "";
         try {
-            System.out.println("Interest Consolidator v" + VERSION + "  args=" + Arrays.toString(args));
+            System.out.println("Interest Consolidator v" + VERSION + "  args=" + maskArgs(args));
+
+            // Options: --password <pw> (repeatable), --passwords-file <file>
+            List<String> rest = new ArrayList<>();
+            for (int i = 0; i < args.length; i++) {
+                String a = args[i];
+                if ((a.equals("--password") || a.equals("-p")) && i + 1 < args.length) {
+                    passwords.add(args[++i]);
+                } else if (a.equals("--dump-text")) {
+                    dumpText = true;
+                } else if (a.equals("--passwords-file") && i + 1 < args.length) {
+                    loadPasswordFile(Paths.get(args[++i]));
+                } else {
+                    rest.add(a);
+                }
+            }
+            if (rest.isEmpty()) {
+                throw new IllegalArgumentException("No PDF file or folder given.\n"
+                        + "Usage: [output.xlsx] <pdf-or-folder>... [--password PW]... [--passwords-file FILE]");
+            }
 
             // If the first argument is not an .xlsx name, treat every argument as an input
             // (PDF file or folder) and save "combined_interest.xlsx" next to the first input.
             String[] inputs;
-            if (args[0].toLowerCase().endsWith(".xlsx") && args.length >= 2) {
-                output = args[0];
-                inputs = Arrays.copyOfRange(args, 1, args.length);
+            if (rest.get(0).toLowerCase().endsWith(".xlsx") && rest.size() >= 2) {
+                output = rest.get(0);
+                inputs = rest.subList(1, rest.size()).toArray(new String[0]);
             } else {
-                inputs = args;
-                Path first = Paths.get(args[0]).toAbsolutePath();
+                inputs = rest.toArray(new String[0]);
+                Path first = Paths.get(inputs[0]).toAbsolutePath();
                 Path dir = Files.isDirectory(first) ? first : first.getParent();
                 output = dir.resolve("combined_interest.xlsx").toString();
+            }
+
+            // A "passwords.txt" inside an input folder is picked up automatically
+            for (String in : inputs) {
+                Path pf = Paths.get(in).resolve("passwords.txt");
+                if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(pf)) loadPasswordFile(pf);
             }
 
             List<Path> pdfs = collectPdfs(inputs);
@@ -145,18 +277,35 @@ public class InterestConsolidator {
     /** Core logic shared by command-line and GUI modes. */
     static void run(String output, List<Path> pdfs) throws IOException {
         Map<String, Account> accounts = new LinkedHashMap<>();
+        List<String> skipped = new ArrayList<>();
         for (Path pdf : pdfs) {
-            processPdf(pdf, accounts);
+            try {
+                processPdf(pdf, accounts);
+            } catch (InvalidPasswordException e) {
+                System.err.println("SKIPPED (password missing or incorrect): " + pdf.getFileName());
+                skipped.add(pdf.getFileName() + "  -  password missing or incorrect");
+            } catch (IOException e) {
+                System.err.println("SKIPPED (" + e + "): " + pdf.getFileName());
+                skipped.add(pdf.getFileName() + "  -  " + e);
+            }
+        }
+        if (skipped.size() == pdfs.size()) {
+            throw new IOException("None of the PDFs could be read, so no spreadsheet was written.");
         }
         Map<String, HolderTotal> holderTotals = computeHolderTotals(accounts);
-        writeWorkbook(output, accounts, holderTotals);
-        System.out.printf("Processed %d PDF(s): %d unique accounts, %d holders -> %s%n",
-                pdfs.size(), accounts.size(), holderTotals.size(), output);
+        writeWorkbook(output, accounts, holderTotals, skipped);
+        System.out.printf("Processed %d of %d PDF(s): %d unique accounts, %d holders -> %s%n",
+                pdfs.size() - skipped.size(), pdfs.size(), accounts.size(), holderTotals.size(), output);
+        if (!skipped.isEmpty()) {
+            System.err.println("WARNING: " + skipped.size() + " file(s) were skipped, so the totals are INCOMPLETE:");
+            for (String sk : skipped) System.err.println("   " + sk);
+        }
     }
 
     // ---------- simple GUI (used by the Windows .exe) ----------
 
     private static void runGui() throws Exception {
+        forceDialog = true;
         try {
             UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
         } catch (Exception ignored) { }
@@ -230,32 +379,98 @@ public class InterestConsolidator {
 
     // ---------- PDF parsing ----------
 
-    private static void processPdf(Path pdf, Map<String, Account> accounts) throws IOException {
-        String text;
-        try (PDDocument doc = Loader.loadPDF(pdf.toFile())) {
-            PDFTextStripper stripper = new PDFTextStripper();
-            stripper.setSortByPosition(true);
-            text = stripper.getText(doc);
-        }
+    static boolean dumpText = false;
 
-        String holder = extractHolder(text);
-        if (holder == null) {
-            System.err.println("WARNING: no 'Account holder name:' found in " + pdf.getFileName()
-                    + " - using file name as holder.");
-            holder = pdf.getFileName().toString();
-        }
+    private static final Pattern AMOUNT = Pattern.compile("-?[\\d,]*\\d(?:\\.\\d+)?");
 
-        int rows = 0;
+    private static String extractText(PDDocument doc, boolean sort) throws IOException {
+        PDFTextStripper stripper = new PDFTextStripper();
+        stripper.setSortByPosition(sort);
+        return stripper.getText(doc);
+    }
+
+    private static boolean isAccountNumber(String tok, int minDigits) {
+        return tok.matches("[A-Za-z0-9/\\-]+") && tok.replaceAll("\\D", "").length() >= minDigits;
+    }
+
+    /** Returns {account, interest, tds} triples found in the text. */
+    private static List<String[]> parseRows(String text) {
+        List<String[]> rows = new ArrayList<>();
+
+        // Strategy A: one table row per line
         for (String line : text.split("\\R")) {
             Matcher m = ROW.matcher(line);
-            if (!m.matches()) continue;
+            if (m.matches() && isAccountNumber(m.group(1).trim(), 4)) {
+                rows.add(new String[]{m.group(1).trim(), m.group(2), m.group(3)});
+            }
+        }
+        if (!rows.isEmpty()) return rows;
 
-            String acct = m.group(1).trim();
-            // an account number must contain digits and look like a number, not e.g. "Page 1 2"
-            if (!acct.matches(".*\\d.*") || acct.replaceAll("\\D", "").length() < 4) continue;
+        // Strategy B: cells may be on separate lines - look for  <account> <amount> <amount>  in the token stream
+        List<String> t = new ArrayList<>();
+        for (String x : text.replace("\u20B9", " ").split("\\s+")) {
+            if (x.isEmpty()) continue;
+            String l = x.toLowerCase();
+            if (l.equals("rs") || l.equals("rs.") || l.equals("inr")) continue;
+            t.add(x);
+        }
+        for (int i = 0; i + 2 < t.size(); i++) {
+            if (isAccountNumber(t.get(i), 6)
+                    && AMOUNT.matcher(t.get(i + 1)).matches() && AMOUNT.matcher(t.get(i + 2)).matches()) {
+                rows.add(new String[]{t.get(i), t.get(i + 1), t.get(i + 2)});
+                i += 2;
+            }
+        }
+        return rows;
+    }
 
-            BigDecimal interest = toAmount(m.group(2));
-            BigDecimal tds = toAmount(m.group(3));
+    private static void processPdf(Path pdf, Map<String, Account> accounts) throws IOException {
+        String name = pdf.getFileName().toString();
+        String holder;
+        List<String[]> rows;
+        StringBuilder dump = new StringBuilder();
+        int chars;
+
+        try (PDDocument doc = openPdf(pdf)) {
+            String text = extractText(doc, true);
+            dump.append("===== extracted with position sorting =====\n").append(text);
+            rows = parseRows(text);
+            holder = extractHolder(text);
+            chars = text.replaceAll("\\s", "").length();
+
+            if (rows.isEmpty() || holder == null) {   // retry using the PDF's own content order
+                String raw = extractText(doc, false);
+                dump.append("\n===== extracted in content order =====\n").append(raw);
+                if (rows.isEmpty()) rows = parseRows(raw);
+                if (holder == null) holder = extractHolder(raw);
+                chars = Math.max(chars, raw.replaceAll("\\s", "").length());
+            }
+        }
+
+        boolean problem = rows.isEmpty() || holder == null;
+        if (holder == null) {
+            System.err.println("WARNING: no 'Account holder name' found in " + name + " - using file name as holder.");
+            holder = name;
+        }
+        if (rows.isEmpty()) {
+            System.err.println("WARNING: no 'account / interest / TDS' rows recognised in " + name);
+        }
+        if (chars < 50) {
+            System.err.println("WARNING: almost no text could be extracted from " + name
+                    + " - it may be a scanned image (needs OCR) or use unreadable fonts.");
+        }
+        if (dumpText || problem) {
+            Path dumpFile = Paths.get(System.getProperty("java.io.tmpdir"), name + ".extracted.txt");
+            try {
+                Files.write(dumpFile, dump.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                System.err.println("  extracted text saved to: " + dumpFile);
+            } catch (IOException ignored) { }
+        }
+
+        for (String[] r : rows) {
+            String acct = r[0].trim();
+            BigDecimal interest = toAmount(r[1]);
+            BigDecimal tds = toAmount(r[2]);
 
             Account existing = accounts.get(acct);
             if (existing == null) {
@@ -264,18 +479,25 @@ public class InterestConsolidator {
             } else if (existing.interest.compareTo(interest) != 0 || existing.tds.compareTo(tds) != 0) {
                 System.err.printf("WARNING: account %s has different amounts in %s than in %s "
                                 + "(keeping first: %s / %s, found: %s / %s)%n",
-                        acct, pdf.getFileName(), existing.sources, existing.interest, existing.tds, interest, tds);
+                        acct, name, existing.sources, existing.interest, existing.tds, interest, tds);
             }
             existing.holders.add(holder);
-            existing.sources.add(pdf.getFileName().toString());
-            rows++;
+            existing.sources.add(name);
         }
-        System.out.printf("  %s: holder='%s', %d row(s)%n", pdf.getFileName(), holder, rows);
+        System.out.printf("  %s: holder='%s', %d row(s)%n", name, holder, rows.size());
     }
+
+    /** Fallback: the label's first word ("Account") may be separated from "holder name:" by other cells. */
+    private static final Pattern HOLDER_SHORT = Pattern.compile(
+            "holder'?s?\\s*name\\s*[:\\-\\u2013]?\\s*([^\\r\\n]*)(?:\\R\\s*([^\\r\\n]+))?",
+            Pattern.CASE_INSENSITIVE);
 
     private static String extractHolder(String text) {
         Matcher m = HOLDER.matcher(text);
-        if (!m.find()) return null;
+        if (!m.find()) {
+            m = HOLDER_SHORT.matcher(text);
+            if (!m.find()) return null;
+        }
         String name = m.group(1) == null ? "" : m.group(1).trim();
         if (name.isEmpty() && m.group(2) != null) {
             name = m.group(2).trim();   // name wrapped onto next line
@@ -307,7 +529,7 @@ public class InterestConsolidator {
     // ---------- Excel output ----------
 
     private static void writeWorkbook(String path, Map<String, Account> accounts,
-                                      Map<String, HolderTotal> totals) throws IOException {
+                                      Map<String, HolderTotal> totals, List<String> skipped) throws IOException {
         try (Workbook wb = new XSSFWorkbook()) {
             CellStyle header = wb.createCellStyle();
             Font bold = wb.createFont();
@@ -377,6 +599,14 @@ public class InterestConsolidator {
                     "Note: joint accounts are counted in full under each holder, so holder totals can exceed the grand total.");
             autosize(s2, 4);
             s2.createFreezePane(0, 1);
+
+            if (!skipped.isEmpty()) {
+                Sheet s3 = wb.createSheet("Skipped Files");
+                writeHeader(s3, header, "Skipped files - NOT included in the totals");
+                int r3 = 1;
+                for (String sk : skipped) s3.createRow(r3++).createCell(0).setCellValue(sk);
+                autosize(s3, 1);
+            }
 
             try (FileOutputStream out = new FileOutputStream(new File(path))) {
                 wb.write(out);
