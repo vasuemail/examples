@@ -46,13 +46,17 @@ public class InterestConsolidator {
 
     static class Account {
         final String number;
+        final int format;      // 1 = Account/Interest/TDS layout, 2 = second bank's layout
+        final String bank;     // label shown in the workbook
         final BigDecimal interest;
         final BigDecimal tds;
         final Set<String> holders = new LinkedHashSet<>();
         final Set<String> sources = new LinkedHashSet<>();
 
-        Account(String number, BigDecimal interest, BigDecimal tds) {
+        Account(String number, int format, String bank, BigDecimal interest, BigDecimal tds) {
             this.number = number;
+            this.format = format;
+            this.bank = bank;
             this.interest = interest;
             this.tds = tds;
         }
@@ -67,7 +71,7 @@ public class InterestConsolidator {
         BigDecimal jointTds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.7";
+    static final String VERSION = "1.8";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -221,6 +225,8 @@ public class InterestConsolidator {
                 String a = args[i];
                 if ((a.equals("--password") || a.equals("-p")) && i + 1 < args.length) {
                     passwords.add(args[++i]);
+                } else if (a.equals("--aliases") && i + 1 < args.length) {
+                    loadAliasFile(Paths.get(args[++i]));
                 } else if (a.equals("--dump-text")) {
                     dumpText = true;
                 } else if (a.equals("--passwords-file") && i + 1 < args.length) {
@@ -251,6 +257,8 @@ public class InterestConsolidator {
             for (String in : inputs) {
                 Path pf = Paths.get(in).resolve("passwords.txt");
                 if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(pf)) loadPasswordFile(pf);
+                Path af = Paths.get(in).resolve("holder-aliases.txt");
+                if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(af)) loadAliasFile(af);
             }
 
             List<Path> pdfs = collectPdfs(inputs);
@@ -300,10 +308,23 @@ public class InterestConsolidator {
         if (skipped.size() == pdfs.size()) {
             throw new IOException("None of the PDFs could be read, so no spreadsheet was written.");
         }
-        Map<String, HolderTotal> holderTotals = computeHolderTotals(accounts);
-        writeWorkbook(output, accounts, holderTotals, skipped);
+        Map<String, HolderTotal> holderTotals = computeHolderTotals(accounts.values());
+        writeWorkbook(output, accounts.values(), skipped);
         System.out.printf("Processed %d of %d PDF(s): %d unique accounts, %d holders -> %s%n",
                 pdfs.size() - skipped.size(), pdfs.size(), accounts.size(), holderTotals.size(), output);
+
+        Map<String, Set<String>> holderBanks = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Account a : accounts.values()) {
+            for (String h : a.holders) holderBanks.computeIfAbsent(h, k -> new TreeSet<>()).add(a.bank);
+        }
+        System.out.println("Account holders found (and the bank layouts they appear in):");
+        for (Map.Entry<String, Set<String>> e : holderBanks.entrySet()) {
+            System.out.println("   " + e.getKey() + "  ->  " + String.join(", ", e.getValue()));
+        }
+        if (bankLabels.size() > 1) {
+            System.out.println("If one person is spelled differently in different banks' PDFs, add lines like\n"
+                    + "   NAME AS IN BANK 2=NAME AS IN BANK 1\nto holder-aliases.txt in the PDF folder (or use --aliases FILE) and run again.");
+        }
         if (!skipped.isEmpty()) {
             System.err.println("WARNING: " + skipped.size() + " file(s) were skipped, so the totals are INCOMPLETE:");
             for (String sk : skipped) System.err.println("   " + sk);
@@ -462,45 +483,185 @@ public class InterestConsolidator {
         }
     }
 
+    // ----- second layout: ACCOUNT NUMBER, BR.CODE, A/C DESC, BALANCE AS ON, INTEREST PAID, INTEREST ACCRUAL,
+    //       TOTAL TAX DEDUCTED, OVERHEAD TAX DEDUCTED, CURRENCY;  holder follows "A/CS in the name of" -----
+
+    private static final String NUM = "-?[\\d,]*\\d(?:\\.\\d+)?";
+    private static final Pattern DEC = Pattern.compile("-?[\\d,]*\\d\\.\\d+");
+
+    private static final Pattern LABEL2 = Pattern.compile(
+            "A\\s*/\\s*CS?\\s+in\\s+the\\s+name\\s+of", Pattern.CASE_INSENSITIVE);
+
+    /** "A/CS in the name of" followed by the holder's four words (may wrap onto the next line). */
+    private static final Pattern HOLDER2 = Pattern.compile(
+            "A\\s*/\\s*CS?\\s+in\\s+the\\s+name\\s+of\\s*[:\\-\\u2013]?\\s*(\\S+(?:\\s+\\S+){3})", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern ROW2 = Pattern.compile(
+            "^\\s*(\\S+)\\s+(\\S+)\\s+(?:(.+?)\\s+)?(" + NUM + ")(?:\\s*(?:Cr|Dr)\\.?)?"
+                    + "\\s+(" + NUM + ")\\s+(" + NUM + ")\\s+(" + NUM + ")\\s+(" + NUM + ")"
+                    + "(?:\\s+([A-Za-z]{3}))?\\s*$", Pattern.CASE_INSENSITIVE);
+
+    private static int detectFormat(String text) {
+        if (LABEL2.matcher(text).find() || text.toUpperCase(java.util.Locale.ROOT).contains("BR.CODE")) return 2;
+        return 1;
+    }
+
+    private static String extractHolder2(String text) {
+        Matcher m = HOLDER2.matcher(text);
+        if (!m.find()) return null;
+        return m.group(1).trim().replaceAll("\\s+", " ");
+    }
+
+    /** Rows as {account, interest (paid + accrual), TDS (total tax + overhead tax)}. */
+    private static List<String[]> parseRows2(String text) {
+        List<String[]> rows = new ArrayList<>();
+
+        // Strategy A: one table row per line
+        for (String line : text.split("\\R")) {
+            Matcher m = ROW2.matcher(line);
+            if (m.matches() && isAccountNumber(m.group(1).trim(), 5)) {
+                BigDecimal interest = toAmount(m.group(5)).add(toAmount(m.group(6)));
+                BigDecimal tax = toAmount(m.group(7)).add(toAmount(m.group(8)));
+                rows.add(new String[]{m.group(1).trim(), interest.toPlainString(), tax.toPlainString()});
+            }
+        }
+        if (!rows.isEmpty()) return rows;
+
+        // Strategy B: cells on separate lines - an account number followed (soon) by five decimal amounts:
+        // balance, interest paid, interest accrual, total tax, overhead tax
+        String[] tok = text.split("\\s+");
+        for (int i = 0; i < tok.length; i++) {
+            if (!isAccountNumber(tok[i], 6) || DEC.matcher(tok[i]).matches()) continue;
+            for (int j = i + 1; j + 4 < tok.length && j <= i + 15; j++) {
+                boolean five = true;
+                for (int k = 0; k < 5 && five; k++) five = DEC.matcher(tok[j + k]).matches();
+                if (five) {
+                    BigDecimal interest = toAmount(tok[j + 1]).add(toAmount(tok[j + 2]));
+                    BigDecimal tax = toAmount(tok[j + 3]).add(toAmount(tok[j + 4]));
+                    rows.add(new String[]{tok[i], interest.toPlainString(), tax.toPlainString()});
+                    i = j + 4;
+                    break;
+                }
+            }
+        }
+        return rows;
+    }
+
+    // ----- bank labels and holder aliases -----
+
+    static final Map<Integer, String> bankLabels = new HashMap<>();
+    /** Maps a holder name as printed in a PDF to the name to use for summing (see holder-aliases.txt). */
+    static final Map<String, String> aliases = new HashMap<>();
+
+    private static String normName(String n) {
+        return n.trim().replaceAll("\\s+", " ").toUpperCase(java.util.Locale.ROOT);
+    }
+
+    /** Label = text before the first "_" of the first file seen in that layout (e.g. BOI_xxx.pdf -> BOI). */
+    private static String bankLabel(int format, String fileName) {
+        String l = bankLabels.get(format);
+        if (l != null) return l;
+        int us = fileName.indexOf('_');
+        l = (us > 0 ? fileName.substring(0, us) : "Bank " + format).toUpperCase(java.util.Locale.ROOT)
+                .replaceAll("[^A-Z0-9 ]", "").trim();
+        if (l.isEmpty()) l = "BANK " + format;
+        if (bankLabels.containsValue(l)) l = l + "-" + format;
+        bankLabels.put(format, l);
+        return l;
+    }
+
+    /** Alias file: one "NAME AS IN PDF=NAME TO USE" per line; # starts a comment. */
+    static void loadAliasFile(Path f) throws IOException {
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.nio.charset.CharacterCodingException e) {
+            lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.ISO_8859_1);
+        }
+        int n = 0;
+        for (String line : lines) {
+            String t = line.replace("\uFEFF", "").trim();
+            int eq = t.indexOf('=');
+            if (t.isEmpty() || t.startsWith("#") || eq <= 0) continue;
+            aliases.put(normName(t.substring(0, eq)), normName(t.substring(eq + 1)));
+            n++;
+        }
+        System.out.println("Loaded " + n + " holder alias(es) from " + f);
+    }
+
+    // ----- per-PDF processing -----
+
+    static class Parsed {
+        int format = 1;
+        List<String[]> rows = new ArrayList<>();
+        String holder;
+    }
+
+    private static Parsed parseText(String text) {
+        Parsed p = new Parsed();
+        p.format = detectFormat(text);
+        if (p.format == 2) {
+            p.rows = parseRows2(text);
+            p.holder = extractHolder2(text);
+        } else {
+            p.rows = parseRows(text);
+            p.holder = extractHolder(text);
+        }
+        return p;
+    }
+
     private static void processPdf(Path pdf, Map<String, Account> accounts) throws IOException {
         String name = pdf.getFileName().toString();
-        String holder;
-        List<String[]> rows;
         StringBuilder dump = new StringBuilder();
         int chars;
         String used;
+        Parsed best;
 
         try (PDDocument doc = openPdf(pdf)) {
             String text = extractText(doc, true);
             dump.append("===== extracted with position sorting =====\n").append(text);
-            rows = parseRows(text);
+            best = parseText(text);
             used = text;
-            holder = extractHolder(text);
             chars = text.replaceAll("\\s", "").length();
 
-            if (rows.isEmpty() || holder == null) {   // retry using the PDF's own content order
+            if (best.rows.isEmpty() || best.holder == null) {   // retry using the PDF's own content order
                 String raw = extractText(doc, false);
                 dump.append("\n===== extracted in content order =====\n").append(raw);
-                if (rows.isEmpty()) { rows = parseRows(raw); used = raw; }
-                if (holder == null) holder = extractHolder(raw);
+                Parsed alt = parseText(raw);
+                if (best.rows.isEmpty() && !alt.rows.isEmpty()) {
+                    best.rows = alt.rows;
+                    best.format = alt.format;
+                    used = raw;
+                }
+                if (best.holder == null) best.holder = alt.holder;
                 chars = Math.max(chars, raw.replaceAll("\\s", "").length());
             }
         }
 
+        int format = best.format;
+        List<String[]> rows = best.rows;
+        String holder = best.holder;
+        String bank = bankLabel(format, name);
+
         boolean problem = rows.isEmpty() || holder == null;
         if (holder == null) {
-            System.err.println("WARNING: no 'Account holder name' found in " + name + " - using file name as holder.");
+            System.err.println("WARNING: no " + (format == 2 ? "'A/CS in the name of'" : "'Account holder name'")
+                    + " found in " + name + " - using file name as holder.");
             holder = name;
         }
         if (rows.isEmpty()) {
-            System.err.println("WARNING: no 'account / interest / TDS' rows recognised in " + name);
+            System.err.println("WARNING: no table rows recognised in " + name + " (layout "
+                    + (format == 2 ? "2: account / interest paid / accrual / tax" : "1: account / interest / TDS") + ")");
         }
         if (chars < 50) {
             System.err.println("WARNING: almost no text could be extracted from " + name
                     + " - it may be a scanned image (needs OCR) or use unreadable fonts.");
         }
-        holder = holder.trim().replaceAll("\\s+", " ").toUpperCase(java.util.Locale.ROOT);
-        checkTotals(name, used, rows);
+        holder = normName(holder);
+        String aliased = aliases.get(holder);
+        if (aliased != null) holder = aliased;
+
+        if (format == 1) checkTotals(name, used, rows);
         if (dumpText || problem) {
             Path dumpFile = Paths.get(System.getProperty("java.io.tmpdir"), name + ".extracted.txt");
             try {
@@ -514,10 +675,11 @@ public class InterestConsolidator {
             BigDecimal interest = toAmount(r[1]);
             BigDecimal tds = toAmount(r[2]);
 
-            Account existing = accounts.get(acct);
+            String key = format + "|" + acct;
+            Account existing = accounts.get(key);
             if (existing == null) {
-                existing = new Account(acct, interest, tds);
-                accounts.put(acct, existing);
+                existing = new Account(acct, format, bank, interest, tds);
+                accounts.put(key, existing);
             } else if (existing.interest.compareTo(interest) != 0 || existing.tds.compareTo(tds) != 0) {
                 System.err.printf("WARNING: account %s has different amounts in %s than in %s "
                                 + "(keeping first: %s / %s, found: %s / %s)%n",
@@ -526,7 +688,7 @@ public class InterestConsolidator {
             existing.holders.add(holder);
             existing.sources.add(name);
         }
-        System.out.printf("  %s: holder='%s', %d row(s)%n", name, holder, rows.size());
+        System.out.printf("  %s [%s]: holder='%s', %d row(s)%n", name, bank, holder, rows.size());
     }
 
     /** Fallback: the label's first word ("Account") may be separated from "holder name:" by other cells. */
@@ -567,9 +729,9 @@ public class InterestConsolidator {
     // ---------- totals ----------
 
     /** A joint account contributes to the total of every holder it belongs to. */
-    private static Map<String, HolderTotal> computeHolderTotals(Map<String, Account> accounts) {
+    private static Map<String, HolderTotal> computeHolderTotals(Collection<Account> accounts) {
         Map<String, HolderTotal> totals = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        for (Account a : accounts.values()) {
+        for (Account a : accounts) {
             for (String h : a.holders) {
                 HolderTotal t = totals.computeIfAbsent(h, k -> new HolderTotal());
                 t.accounts++;
@@ -599,141 +761,72 @@ public class InterestConsolidator {
         if (style != null) c.setCellStyle(style);
     }
 
-    private static void writeWorkbook(String path, Map<String, Account> accounts,
-                                      Map<String, HolderTotal> totals, List<String> skipped) throws IOException {
+    private static void setCount(Row row, int col, int v, CellStyle style) {
+        Cell c = row.createCell(col);
+        c.setCellValue(v);
+        if (style != null) c.setCellStyle(style);
+    }
+
+    static class Styles {
+        CellStyle header, band, money, moneyBold, bold;
+    }
+
+    private static String sheetName(Workbook wb, String prefix, String suffix) {
+        String base = (prefix + " - " + suffix).replaceAll("[\\[\\]:*?/\\\\]", "");
+        if (base.length() > 31) base = base.substring(0, 31);
+        String name = base;
+        int n = 2;
+        while (wb.getSheet(name) != null) {
+            String tail = "~" + n++;
+            name = base.substring(0, Math.min(base.length(), 31 - tail.length())) + tail;
+        }
+        return name;
+    }
+
+    private static void writeWorkbook(String path, Collection<Account> allAccounts, List<String> skipped)
+            throws IOException {
         try (Workbook wb = new XSSFWorkbook()) {
-            CellStyle header = wb.createCellStyle();
+            Styles st = new Styles();
+            st.header = wb.createCellStyle();
             Font bold = wb.createFont();
             bold.setBold(true);
-            header.setFont(bold);
-            header.setFillForegroundColor(IndexedColors.GREY_25_PERCENT.getIndex());
-            header.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            st.header.setFont(bold);
+            st.header.setFillForegroundColor(IndexedColors.GREY_25_PERCENT.getIndex());
+            st.header.setFillPattern(FillPatternType.SOLID_FOREGROUND);
 
-            CellStyle band = wb.createCellStyle();
-            band.setFont(bold);
-            band.setFillForegroundColor(IndexedColors.LIGHT_CORNFLOWER_BLUE.getIndex());
-            band.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            st.band = wb.createCellStyle();
+            st.band.setFont(bold);
+            st.band.setFillForegroundColor(IndexedColors.LIGHT_CORNFLOWER_BLUE.getIndex());
+            st.band.setFillPattern(FillPatternType.SOLID_FOREGROUND);
 
-            CellStyle money = wb.createCellStyle();
-            money.setDataFormat(wb.createDataFormat().getFormat("#,##0.00"));
+            st.money = wb.createCellStyle();
+            st.money.setDataFormat(wb.createDataFormat().getFormat("#,##0.00"));
+            st.moneyBold = wb.createCellStyle();
+            st.moneyBold.cloneStyleFrom(st.money);
+            st.moneyBold.setFont(bold);
+            st.bold = wb.createCellStyle();
+            st.bold.setFont(bold);
 
-            CellStyle moneyBold = wb.createCellStyle();
-            moneyBold.cloneStyleFrom(money);
-            moneyBold.setFont(bold);
+            List<String> banks = new ArrayList<>();
+            for (Account a : allAccounts) if (!banks.contains(a.bank)) banks.add(a.bank);
 
-            CellStyle boldStyle = wb.createCellStyle();
-            boldStyle.setFont(bold);
-
-            BigDecimal allInterest = BigDecimal.ZERO, allTds = BigDecimal.ZERO;
-            for (Account a : accounts.values()) {
-                allInterest = allInterest.add(a.interest);
-                allTds = allTds.add(a.tds);
-            }
-
-            // ---- Sheet 1: summary per account holder (each account counted once per holder) ----
-            Sheet s1 = wb.createSheet("Totals by Holder");
-            writeHeader(s1, header, "Account Holder", "Unique Accounts", "Total Interest Paid",
-                    "Total TDS Deducted", "Of which joint accounts", "Joint Interest", "Joint TDS");
-            int r = 1;
-            for (Map.Entry<String, HolderTotal> e : totals.entrySet()) {
-                HolderTotal t = e.getValue();
-                Row row = s1.createRow(r++);
-                setText(row, 0, e.getKey(), null);
-                row.createCell(1).setCellValue(t.accounts);
-                setMoney(row, 2, t.interest, money);
-                setMoney(row, 3, t.tds, money);
-                row.createCell(4).setCellValue(t.jointAccounts);
-                setMoney(row, 5, t.jointInterest, money);
-                setMoney(row, 6, t.jointTds, money);
-            }
-            r++;
-            Row all = s1.createRow(r++);
-            setText(all, 0, "ALL HOLDERS COMBINED (each account counted once)", boldStyle);
-            Cell allCount = all.createCell(1);
-            allCount.setCellValue(accounts.size());
-            allCount.setCellStyle(boldStyle);
-            setMoney(all, 2, allInterest, moneyBold);
-            setMoney(all, 3, allTds, moneyBold);
-            r++;
-            setText(s1.createRow(r), 0,
-                    "Within each holder every account is counted once. A joint account is included in the totals of each of "
-                            + "its holders, so the holder rows add up to more than the combined row.", null);
-            autosize(s1, 7);
-            s1.createFreezePane(0, 1);
-
-            // ---- Sheet 2: accounts listed under each holder, with a total per holder ----
-            Sheet s2 = wb.createSheet("By Holder");
-            writeHeader(s2, header, "Account Number", "Interest Paid", "TDS Deducted", "Also held by", "Source File(s)");
-            Map<String, List<Account>> byHolder = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            for (Account a : accounts.values()) {
-                for (String h : a.holders) {
-                    byHolder.computeIfAbsent(h, k -> new ArrayList<>()).add(a);
+            // all banks together: holders with the same name are summed across banks
+            writeScope(wb, st, "All Banks", allAccounts, banks.size() > 1 ? banks : null);
+            // and each bank on its own (only worth separate sheets if there is more than one)
+            if (banks.size() > 1) {
+                for (String bank : banks) {
+                    List<Account> mine = new ArrayList<>();
+                    for (Account a : allAccounts) if (a.bank.equals(bank)) mine.add(a);
+                    writeScope(wb, st, bank, mine, null);
                 }
             }
-            int r2 = 1;
-            for (Map.Entry<String, List<Account>> e : byHolder.entrySet()) {
-                String holderName = e.getKey();
-                Row hr = s2.createRow(r2++);
-                setText(hr, 0, holderName, band);
-                for (int c = 1; c < 5; c++) hr.createCell(c).setCellStyle(band);
-
-                int first = r2 + 1;                      // Excel row number of the first account row
-                for (Account a : e.getValue()) {
-                    Row row = s2.createRow(r2++);
-                    setText(row, 0, a.number, null);
-                    setMoney(row, 1, a.interest, money);
-                    setMoney(row, 2, a.tds, money);
-                    Set<String> others = new LinkedHashSet<>(a.holders);
-                    others.remove(holderName);
-                    setText(row, 3, String.join(", ", others), null);
-                    setText(row, 4, String.join(", ", a.sources), null);
-                }
-                int last = r2;                           // Excel row number of the last account row
-
-                Row tr = s2.createRow(r2++);
-                setText(tr, 0, "TOTAL for " + holderName + " (" + e.getValue().size() + " accounts)", boldStyle);
-                Cell ti = tr.createCell(1);
-                ti.setCellFormula("SUM(B" + first + ":B" + last + ")");
-                ti.setCellStyle(moneyBold);
-                Cell tt = tr.createCell(2);
-                tt.setCellFormula("SUM(C" + first + ":C" + last + ")");
-                tt.setCellStyle(moneyBold);
-                r2++;                                    // blank line between holders
-            }
-            autosize(s2, 5);
-            s2.createFreezePane(0, 1);
-
-            // ---- Sheet 3: every unique account once ----
-            Sheet s3 = wb.createSheet("Combined Accounts");
-            writeHeader(s3, header, "Account Number", "Account Holder(s)", "Interest Paid", "TDS Deducted", "Source File(s)");
-            int r3 = 1;
-            for (Account a : accounts.values()) {
-                Row row = s3.createRow(r3++);
-                setText(row, 0, a.number, null);
-                setText(row, 1, String.join(", ", a.holders), null);
-                setMoney(row, 2, a.interest, money);
-                setMoney(row, 3, a.tds, money);
-                setText(row, 4, String.join(", ", a.sources), null);
-            }
-            if (!accounts.isEmpty()) {
-                Row grand = s3.createRow(r3 + 1);
-                setText(grand, 1, "ALL HOLDERS COMBINED (" + accounts.size() + " unique accounts)", boldStyle);
-                Cell gi = grand.createCell(2);
-                gi.setCellFormula("SUM(C2:C" + r3 + ")");
-                gi.setCellStyle(moneyBold);
-                Cell gt = grand.createCell(3);
-                gt.setCellFormula("SUM(D2:D" + r3 + ")");
-                gt.setCellStyle(moneyBold);
-            }
-            autosize(s3, 5);
-            s3.createFreezePane(0, 1);
 
             if (!skipped.isEmpty()) {
-                Sheet s4 = wb.createSheet("Skipped Files");
-                writeHeader(s4, header, "Skipped files - NOT included in the totals");
-                int r4 = 1;
-                for (String sk : skipped) s4.createRow(r4++).createCell(0).setCellValue(sk);
-                autosize(s4, 1);
+                Sheet sk = wb.createSheet(sheetName(wb, "Skipped", "Files"));
+                writeHeader(sk, st.header, "Skipped files - NOT included in the totals");
+                int rr = 1;
+                for (String x : skipped) sk.createRow(rr++).createCell(0).setCellValue(x);
+                autosize(sk, 1);
             }
 
             wb.getCreationHelper().createFormulaEvaluator().evaluateAll();   // store formula results in the file
@@ -742,6 +835,158 @@ public class InterestConsolidator {
                 wb.write(out);
             }
         }
+    }
+
+    /** Writes the three report sheets (totals by holder, accounts by holder, all accounts) for a set of accounts. */
+    private static void writeScope(Workbook wb, Styles st, String prefix, Collection<Account> accts,
+                                   List<String> bankColumns) {
+        if (accts.isEmpty()) return;
+        Map<String, HolderTotal> totals = computeHolderTotals(accts);
+
+        BigDecimal allInterest = BigDecimal.ZERO, allTds = BigDecimal.ZERO;
+        for (Account a : accts) {
+            allInterest = allInterest.add(a.interest);
+            allTds = allTds.add(a.tds);
+        }
+
+        // per-bank figures for the "all banks" summary
+        Map<String, Map<String, HolderTotal>> perBank = new LinkedHashMap<>();
+        Map<String, BigDecimal[]> bankSums = new LinkedHashMap<>();   // {accounts, interest, tds}
+        if (bankColumns != null) {
+            for (String bank : bankColumns) {
+                List<Account> mine = new ArrayList<>();
+                BigDecimal bi = BigDecimal.ZERO, bt = BigDecimal.ZERO;
+                for (Account a : accts) {
+                    if (a.bank.equals(bank)) {
+                        mine.add(a);
+                        bi = bi.add(a.interest);
+                        bt = bt.add(a.tds);
+                    }
+                }
+                perBank.put(bank, computeHolderTotals(mine));
+                bankSums.put(bank, new BigDecimal[]{BigDecimal.valueOf(mine.size()), bi, bt});
+            }
+        }
+
+        // ---- Totals by Holder ----
+        Sheet s1 = wb.createSheet(sheetName(wb, prefix, "Totals"));
+        List<String> heads = new ArrayList<>(Arrays.asList("Account Holder", "Unique Accounts", "Total Interest Paid",
+                "Total TDS Deducted", "Of which joint accounts", "Joint Interest", "Joint TDS"));
+        if (bankColumns != null) {
+            for (String bank : bankColumns) {
+                heads.add(bank + " Accounts");
+                heads.add(bank + " Interest");
+                heads.add(bank + " TDS");
+            }
+        }
+        writeHeader(s1, st.header, heads.toArray(new String[0]));
+        int r = 1;
+        for (Map.Entry<String, HolderTotal> e : totals.entrySet()) {
+            HolderTotal t = e.getValue();
+            Row row = s1.createRow(r++);
+            setText(row, 0, e.getKey(), null);
+            setCount(row, 1, t.accounts, null);
+            setMoney(row, 2, t.interest, st.money);
+            setMoney(row, 3, t.tds, st.money);
+            setCount(row, 4, t.jointAccounts, null);
+            setMoney(row, 5, t.jointInterest, st.money);
+            setMoney(row, 6, t.jointTds, st.money);
+            int col = 7;
+            if (bankColumns != null) {
+                for (String bank : bankColumns) {
+                    HolderTotal bt = perBank.get(bank).get(e.getKey());
+                    setCount(row, col++, bt == null ? 0 : bt.accounts, null);
+                    setMoney(row, col++, bt == null ? BigDecimal.ZERO : bt.interest, st.money);
+                    setMoney(row, col++, bt == null ? BigDecimal.ZERO : bt.tds, st.money);
+                }
+            }
+        }
+        r++;
+        Row all = s1.createRow(r++);
+        setText(all, 0, "ALL HOLDERS COMBINED (each account counted once)", st.bold);
+        setCount(all, 1, accts.size(), st.bold);
+        setMoney(all, 2, allInterest, st.moneyBold);
+        setMoney(all, 3, allTds, st.moneyBold);
+        if (bankColumns != null) {
+            int col = 7;
+            for (String bank : bankColumns) {
+                BigDecimal[] bs = bankSums.get(bank);
+                setCount(all, col++, bs[0].intValue(), st.bold);
+                setMoney(all, col++, bs[1], st.moneyBold);
+                setMoney(all, col++, bs[2], st.moneyBold);
+            }
+        }
+        r++;
+        setText(s1.createRow(r), 0,
+                "Within each holder every account is counted once. A joint account is included in the totals of each of "
+                        + "its holders, so the holder rows add up to more than the combined row.", null);
+        autosize(s1, heads.size());
+        s1.createFreezePane(1, 1);
+
+        // ---- By Holder: accounts under each holder, with a total per holder ----
+        Sheet s2 = wb.createSheet(sheetName(wb, prefix, "By Holder"));
+        writeHeader(s2, st.header, "Account Number", "Bank", "Interest Paid", "TDS Deducted", "Also held by", "Source File(s)");
+        Map<String, List<Account>> byHolder = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Account a : accts) {
+            for (String h : a.holders) byHolder.computeIfAbsent(h, k -> new ArrayList<>()).add(a);
+        }
+        int r2 = 1;
+        for (Map.Entry<String, List<Account>> e : byHolder.entrySet()) {
+            String holderName = e.getKey();
+            Row hr = s2.createRow(r2++);
+            setText(hr, 0, holderName, st.band);
+            for (int c = 1; c < 6; c++) hr.createCell(c).setCellStyle(st.band);
+
+            int first = r2 + 1;                      // Excel row number of the first account row
+            for (Account a : e.getValue()) {
+                Row row = s2.createRow(r2++);
+                setText(row, 0, a.number, null);
+                setText(row, 1, a.bank, null);
+                setMoney(row, 2, a.interest, st.money);
+                setMoney(row, 3, a.tds, st.money);
+                Set<String> others = new LinkedHashSet<>(a.holders);
+                others.remove(holderName);
+                setText(row, 4, String.join(", ", others), null);
+                setText(row, 5, String.join(", ", a.sources), null);
+            }
+            int last = r2;                           // Excel row number of the last account row
+
+            Row tr = s2.createRow(r2++);
+            setText(tr, 0, "TOTAL for " + holderName + " (" + e.getValue().size() + " accounts)", st.bold);
+            Cell ti = tr.createCell(2);
+            ti.setCellFormula("SUM(C" + first + ":C" + last + ")");
+            ti.setCellStyle(st.moneyBold);
+            Cell tt = tr.createCell(3);
+            tt.setCellFormula("SUM(D" + first + ":D" + last + ")");
+            tt.setCellStyle(st.moneyBold);
+            r2++;                                    // blank line between holders
+        }
+        autosize(s2, 6);
+        s2.createFreezePane(0, 1);
+
+        // ---- Accounts: every unique account once ----
+        Sheet s3 = wb.createSheet(sheetName(wb, prefix, "Accounts"));
+        writeHeader(s3, st.header, "Account Number", "Bank", "Account Holder(s)", "Interest Paid", "TDS Deducted", "Source File(s)");
+        int r3 = 1;
+        for (Account a : accts) {
+            Row row = s3.createRow(r3++);
+            setText(row, 0, a.number, null);
+            setText(row, 1, a.bank, null);
+            setText(row, 2, String.join(", ", a.holders), null);
+            setMoney(row, 3, a.interest, st.money);
+            setMoney(row, 4, a.tds, st.money);
+            setText(row, 5, String.join(", ", a.sources), null);
+        }
+        Row grand = s3.createRow(r3 + 1);
+        setText(grand, 2, "ALL HOLDERS COMBINED (" + accts.size() + " unique accounts)", st.bold);
+        Cell gi = grand.createCell(3);
+        gi.setCellFormula("SUM(D2:D" + r3 + ")");
+        gi.setCellStyle(st.moneyBold);
+        Cell gt = grand.createCell(4);
+        gt.setCellFormula("SUM(E2:E" + r3 + ")");
+        gt.setCellStyle(st.moneyBold);
+        autosize(s3, 6);
+        s3.createFreezePane(0, 1);
     }
 
     private static void writeHeader(Sheet sheet, CellStyle style, String... titles) {
