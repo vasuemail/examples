@@ -1,0 +1,31 @@
+name: Build Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build jar
+        run: mvn -B -q clean package
+      - name: Package Windows app (bundled JRE)
+        shell: cmd
+        run: |
+          mkdir stage
+          copy target\interest-consolidator-1.1.jar stage\
+          jpackage --type app-image --name InterestConsolidator --win-console --input stage --main-jar interest-consolidator-1.1.jar --main-class com.example.InterestConsolidator --add-modules java.base,java.desktop,java.logging,java.xml,java.naming,java.sql,java.management,jdk.unsupported --java-options "-Xmx1g" --dest dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InterestConsolidator-windows
+          path: |
+            dist/InterestConsolidator
+            target/interest-consolidator-1.1.jar
