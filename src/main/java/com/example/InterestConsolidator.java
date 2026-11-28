@@ -64,7 +64,7 @@ public class InterestConsolidator {
         BigDecimal tds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.5";
+    static final String VERSION = "1.6";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -78,6 +78,11 @@ public class InterestConsolidator {
     }
 
     // ---------- PDF passwords ----------
+
+    /** Thrown when no available password opens a PDF. */
+    static class PdfPasswordException extends IOException {
+        PdfPasswordException(String message) { super(message); }
+    }
 
     /** Candidate passwords, most recently successful first. */
     static final List<String> passwords = new ArrayList<>();
@@ -153,7 +158,7 @@ public class InterestConsolidator {
                 System.err.println("Wrong password for " + pdf.getFileName());
             }
         }
-        throw new IOException("No valid password for " + pdf.getFileName());
+        throw new PdfPasswordException("No valid password for " + pdf.getFileName());
     }
 
     private static String promptPassword(String fileName, int attempt) {
@@ -281,7 +286,7 @@ public class InterestConsolidator {
         for (Path pdf : pdfs) {
             try {
                 processPdf(pdf, accounts);
-            } catch (InvalidPasswordException e) {
+            } catch (PdfPasswordException | InvalidPasswordException e) {
                 System.err.println("SKIPPED (password missing or incorrect): " + pdf.getFileName());
                 skipped.add(pdf.getFileName() + "  -  password missing or incorrect");
             } catch (IOException e) {
@@ -386,7 +391,9 @@ public class InterestConsolidator {
     private static String extractText(PDDocument doc, boolean sort) throws IOException {
         PDFTextStripper stripper = new PDFTextStripper();
         stripper.setSortByPosition(sort);
-        return stripper.getText(doc);
+        // Java's \\s does not match non-breaking spaces; the PDF puts one after the rupee sign.
+        return stripper.getText(doc)
+                .replaceAll("[\\u00A0\\u2007\\u202F\\u2000-\\u200B\\u2060\\uFEFF\\u20B9]", " ");
     }
 
     private static boolean isAccountNumber(String tok, int minDigits) {
@@ -424,24 +431,54 @@ public class InterestConsolidator {
         return rows;
     }
 
+    private static final Pattern TOTAL_ROW = Pattern.compile(
+            "(?im)^[ \\t]*Total[ \\t]+(-?[\\d,]*\\d(?:\\.\\d+)?)[ \\t]+(-?[\\d,]*\\d(?:\\.\\d+)?)[ \\t]*$");
+
+    /** Compares the sum of the rows read with the PDF's own "Total" line(s). */
+    private static void checkTotals(String name, String text, List<String[]> rows) {
+        BigDecimal pdfInterest = BigDecimal.ZERO, pdfTds = BigDecimal.ZERO;
+        int n = 0;
+        Matcher m = TOTAL_ROW.matcher(text);
+        while (m.find()) {
+            pdfInterest = pdfInterest.add(toAmount(m.group(1)));
+            pdfTds = pdfTds.add(toAmount(m.group(2)));
+            n++;
+        }
+        if (n == 0 || rows.isEmpty()) return;
+        BigDecimal rowInterest = BigDecimal.ZERO, rowTds = BigDecimal.ZERO;
+        for (String[] r : rows) {
+            rowInterest = rowInterest.add(toAmount(r[1]));
+            rowTds = rowTds.add(toAmount(r[2]));
+        }
+        if (rowInterest.compareTo(pdfInterest) == 0 && rowTds.compareTo(pdfTds) == 0) {
+            System.out.printf("  check OK: rows add up to the PDF's Total line(s) (interest %s, TDS %s)%n",
+                    rowInterest, rowTds);
+        } else {
+            System.err.printf("WARNING: %s - rows add up to interest %s / TDS %s but the PDF's Total line(s) say %s / %s. "
+                    + "Some rows may be missing or misread.%n", name, rowInterest, rowTds, pdfInterest, pdfTds);
+        }
+    }
+
     private static void processPdf(Path pdf, Map<String, Account> accounts) throws IOException {
         String name = pdf.getFileName().toString();
         String holder;
         List<String[]> rows;
         StringBuilder dump = new StringBuilder();
         int chars;
+        String used;
 
         try (PDDocument doc = openPdf(pdf)) {
             String text = extractText(doc, true);
             dump.append("===== extracted with position sorting =====\n").append(text);
             rows = parseRows(text);
+            used = text;
             holder = extractHolder(text);
             chars = text.replaceAll("\\s", "").length();
 
             if (rows.isEmpty() || holder == null) {   // retry using the PDF's own content order
                 String raw = extractText(doc, false);
                 dump.append("\n===== extracted in content order =====\n").append(raw);
-                if (rows.isEmpty()) rows = parseRows(raw);
+                if (rows.isEmpty()) { rows = parseRows(raw); used = raw; }
                 if (holder == null) holder = extractHolder(raw);
                 chars = Math.max(chars, raw.replaceAll("\\s", "").length());
             }
@@ -459,6 +496,7 @@ public class InterestConsolidator {
             System.err.println("WARNING: almost no text could be extracted from " + name
                     + " - it may be a scanned image (needs OCR) or use unreadable fonts.");
         }
+        checkTotals(name, used, rows);
         if (dumpText || problem) {
             Path dumpFile = Paths.get(System.getProperty("java.io.tmpdir"), name + ".extracted.txt");
             try {
