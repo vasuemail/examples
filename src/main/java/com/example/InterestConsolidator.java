@@ -71,7 +71,7 @@ public class InterestConsolidator {
         BigDecimal jointTds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "2.0";
+    static final String VERSION = "2.1";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -603,6 +603,70 @@ public class InterestConsolidator {
         return rows;
     }
 
+    private static final Pattern TOTAL_LINE2 = Pattern.compile(
+            "(?im)^[ \\t]*(?:grand[ \\t]+)?total\\b([^\\r\\n]*)$");
+    private static final Pattern NUM_ONLY = Pattern.compile(NUM);
+
+    /**
+     * "TOTAL" lines of the second layout: values under INTEREST PAID, INTEREST ACCRUAL, TOTAL TAX, OVERHEAD TAX
+     * (a leading balance total is ignored if present). Returns {interest, tds} per TOTAL line found.
+     */
+    private static List<BigDecimal[]> parseTotals2(String text) {
+        List<BigDecimal[]> out = new ArrayList<>();
+        Matcher m = TOTAL_LINE2.matcher(text);
+        while (m.find()) {
+            List<BigDecimal> v = new ArrayList<>();
+            for (String tok : m.group(1).trim().split("\\s+")) {
+                if (NUM_ONLY.matcher(tok).matches()) v.add(toAmount(tok));
+            }
+            if (v.size() >= 4) {
+                int n = v.size();
+                out.add(new BigDecimal[]{v.get(n - 4).add(v.get(n - 3)), v.get(n - 2).add(v.get(n - 1))});
+            }
+        }
+        if (!out.isEmpty()) return out;
+
+        // cells on separate lines: the word TOTAL followed by a run of decimal amounts
+        String[] tok = text.split("\\s+");
+        for (int i = 0; i < tok.length; i++) {
+            if (!tok[i].equalsIgnoreCase("total")) continue;
+            List<BigDecimal> v = new ArrayList<>();
+            for (int j = i + 1; j < tok.length && v.size() < 5 && DEC.matcher(tok[j]).matches(); j++) {
+                v.add(toAmount(tok[j]));
+            }
+            if (v.size() >= 4) {
+                int n = v.size();
+                out.add(new BigDecimal[]{v.get(n - 4).add(v.get(n - 3)), v.get(n - 2).add(v.get(n - 1))});
+            }
+        }
+        return out;
+    }
+
+    /** Compares the rows read with the PDF's own TOTAL line(s) (second layout). */
+    private static void checkTotals2(String name, String text, List<String[]> rows) {
+        List<BigDecimal[]> totals = parseTotals2(text);
+        if (totals.isEmpty() || rows.isEmpty()) return;
+        BigDecimal ri = BigDecimal.ZERO, rt = BigDecimal.ZERO;
+        for (String[] r : rows) {
+            ri = ri.add(toAmount(r[1]));
+            rt = rt.add(toAmount(r[2]));
+        }
+        BigDecimal sumI = BigDecimal.ZERO, sumT = BigDecimal.ZERO;
+        for (BigDecimal[] t : totals) {
+            sumI = sumI.add(t[0]);
+            sumT = sumT.add(t[1]);
+        }
+        BigDecimal[] last = totals.get(totals.size() - 1);   // a grand total printed after page/section totals
+        boolean ok = (ri.compareTo(sumI) == 0 && rt.compareTo(sumT) == 0)
+                || (ri.compareTo(last[0]) == 0 && rt.compareTo(last[1]) == 0);
+        if (ok) {
+            System.out.printf("  check OK: rows add up to the PDF's TOTAL line (interest %s, TDS %s)%n", ri, rt);
+        } else {
+            System.err.printf("WARNING: %s - rows add up to interest %s / TDS %s but the PDF's TOTAL line says %s / %s. "
+                    + "Some rows may be missing or misread.%n", name, ri, rt, last[0], last[1]);
+        }
+    }
+
     // ----- bank labels and holder aliases -----
 
     static final Map<Integer, String> bankLabels = new HashMap<>();
@@ -719,6 +783,7 @@ public class InterestConsolidator {
         if (aliased != null) holder = aliased;
 
         if (format == 1) checkTotals(name, used, rows);
+        else checkTotals2(name, used, rows);
         if (dumpText || problem) {
             Path dumpFile = Paths.get(System.getProperty("java.io.tmpdir"), name + ".extracted.txt");
             try {
