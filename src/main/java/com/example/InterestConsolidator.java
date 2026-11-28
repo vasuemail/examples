@@ -153,7 +153,7 @@ public class InterestConsolidator {
                 System.err.println("Wrong password for " + pdf.getFileName());
             }
         }
-        throw new InvalidPasswordException("No valid password for " + pdf.getFileName());
+        throw new IOException("No valid password for " + pdf.getFileName());
     }
 
     private static String promptPassword(String fileName, int attempt) {
