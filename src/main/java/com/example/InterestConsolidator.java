@@ -64,7 +64,7 @@ public class InterestConsolidator {
         BigDecimal tds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.4";
+    static final String VERSION = "1.5";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -492,7 +492,19 @@ public class InterestConsolidator {
             "holder'?s?\\s*name\\s*[:\\-\\u2013]?\\s*([^\\r\\n]*)(?:\\R\\s*([^\\r\\n]+))?",
             Pattern.CASE_INSENSITIVE);
 
+    /**
+     * Split layout:   "Account <LAST NAME>"  on one line and
+     *                 "holder name: <FIRST NAME>"  on the next  ->  "FIRST LAST".
+     */
+    private static final Pattern HOLDER_SPLIT = Pattern.compile(
+            "(?im)^[ \\t]*Account[ \\t]+(?!holder|number)(\\S[^\\r\\n]*)\\R[ \\t]*holder[ \\t]*name[ \\t]*[:\\-\\u2013][ \\t]*(\\S[^\\r\\n]*)");
+
     private static String extractHolder(String text) {
+        Matcher sp = HOLDER_SPLIT.matcher(text);
+        if (sp.find()) {
+            String full = (sp.group(2).trim() + " " + sp.group(1).trim()).replaceAll("\\s+", " ");
+            if (!full.isEmpty()) return full;
+        }
         Matcher m = HOLDER.matcher(text);
         if (!m.find()) {
             m = HOLDER_SHORT.matcher(text);
