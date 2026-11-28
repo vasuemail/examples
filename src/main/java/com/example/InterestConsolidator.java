@@ -71,7 +71,7 @@ public class InterestConsolidator {
         BigDecimal jointTds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "1.8";
+    static final String VERSION = "1.9";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -103,7 +103,21 @@ public class InterestConsolidator {
      *   statement1.pdf=somepassword  (used only for that file)
      *   # comment lines and blank lines are ignored
      */
+    static final Set<Path> loadedFiles = new HashSet<>();
+
+    private static Path resolveFile(String name, String[] inputs) {
+        Path p = Paths.get(name);
+        if (Files.isRegularFile(p)) return p;
+        for (String in : inputs) {
+            Path d = Paths.get(in);
+            Path base = Files.isDirectory(d) ? d : d.toAbsolutePath().getParent();
+            if (base != null && Files.isRegularFile(base.resolve(name))) return base.resolve(name);
+        }
+        return null;
+    }
+
     static void loadPasswordFile(Path f) throws IOException {
+        if (!loadedFiles.add(f.toAbsolutePath().normalize())) return;   // already loaded
         List<String> lines;
         try {
             lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.UTF_8);
@@ -219,20 +233,35 @@ public class InterestConsolidator {
         try {
             System.out.println("Interest Consolidator v" + VERSION + "  args=" + maskArgs(args));
 
-            // Options: --password <pw> (repeatable), --passwords-file <file>
+            // Options (value may follow after a space or after "="):
+            //   --password PW (repeatable)   --passwords-file FILE   --aliases FILE   --dump-text
             List<String> rest = new ArrayList<>();
+            List<String> pwFiles = new ArrayList<>();
+            List<String> aliasFiles = new ArrayList<>();
             for (int i = 0; i < args.length; i++) {
                 String a = args[i];
-                if ((a.equals("--password") || a.equals("-p")) && i + 1 < args.length) {
-                    passwords.add(args[++i]);
-                } else if (a.equals("--aliases") && i + 1 < args.length) {
-                    loadAliasFile(Paths.get(args[++i]));
+                String val = null;
+                if (a.startsWith("--") && a.indexOf('=') > 0) {
+                    val = a.substring(a.indexOf('=') + 1);
+                    a = a.substring(0, a.indexOf('='));
+                }
+                boolean valueOption = a.equals("--password") || a.equals("-p") || a.equals("--passwords-file")
+                        || a.equals("--password-file") || a.equals("--aliases") || a.equals("--alias-file");
+                if (valueOption) {
+                    if (val == null) {
+                        if (i + 1 >= args.length) throw new IllegalArgumentException("Option " + a + " needs a value");
+                        val = args[++i];
+                    }
+                    if (a.equals("--password") || a.equals("-p")) passwords.add(val);
+                    else if (a.startsWith("--password")) pwFiles.add(val);
+                    else aliasFiles.add(val);
                 } else if (a.equals("--dump-text")) {
                     dumpText = true;
-                } else if (a.equals("--passwords-file") && i + 1 < args.length) {
-                    loadPasswordFile(Paths.get(args[++i]));
+                } else if (a.startsWith("--")) {
+                    throw new IllegalArgumentException("Unknown option: " + a
+                            + "  (known: --password, --passwords-file, --aliases, --dump-text)");
                 } else {
-                    rest.add(a);
+                    rest.add(args[i]);
                 }
             }
             if (rest.isEmpty()) {
@@ -253,7 +282,19 @@ public class InterestConsolidator {
                 output = dir.resolve("combined_interest.xlsx").toString();
             }
 
-            // A "passwords.txt" inside an input folder is picked up automatically
+            // Files named with --passwords-file / --aliases: as given, else looked up inside the PDF folder
+            for (String f : pwFiles) {
+                Path found = resolveFile(f, inputs);
+                if (found == null) System.err.println("WARNING: password file not found: " + f);
+                else loadPasswordFile(found);
+            }
+            for (String f : aliasFiles) {
+                Path found = resolveFile(f, inputs);
+                if (found == null) System.err.println("WARNING: alias file not found: " + f);
+                else loadAliasFile(found);
+            }
+
+            // A "passwords.txt" / "holder-aliases.txt" inside an input folder is picked up automatically
             for (String in : inputs) {
                 Path pf = Paths.get(in).resolve("passwords.txt");
                 if (Files.isDirectory(Paths.get(in)) && Files.isRegularFile(pf)) loadPasswordFile(pf);
@@ -572,6 +613,7 @@ public class InterestConsolidator {
 
     /** Alias file: one "NAME AS IN PDF=NAME TO USE" per line; # starts a comment. */
     static void loadAliasFile(Path f) throws IOException {
+        if (!loadedFiles.add(f.toAbsolutePath().normalize())) return;   // already loaded
         List<String> lines;
         try {
             lines = Files.readAllLines(f, java.nio.charset.StandardCharsets.UTF_8);
