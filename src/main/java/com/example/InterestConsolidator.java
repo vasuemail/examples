@@ -1,7 +1,12 @@
 package com.example;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentInformation;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.ss.usermodel.*;
@@ -71,7 +76,7 @@ public class InterestConsolidator {
         BigDecimal jointTds = BigDecimal.ZERO;
     }
 
-    static final String VERSION = "2.1";
+    static final String VERSION = "2.3";
 
     /** Sends everything written to it to two streams (console + in-memory buffer). */
     static class Tee extends java.io.OutputStream {
@@ -85,6 +90,11 @@ public class InterestConsolidator {
     }
 
     // ---------- PDF passwords ----------
+
+    /** A PDF was opened but no account rows could be read from it. */
+    static class NoDataException extends IOException {
+        NoDataException(String message) { super(message); }
+    }
 
     /** Thrown when no available password opens a PDF. */
     static class PdfPasswordException extends IOException {
@@ -356,6 +366,9 @@ public class InterestConsolidator {
             } catch (PdfPasswordException | InvalidPasswordException e) {
                 System.err.println("SKIPPED (password missing or incorrect): " + pdf.getFileName());
                 skipped.add(pdf.getFileName() + "  -  password missing or incorrect");
+            } catch (NoDataException e) {
+                System.err.println("SKIPPED (" + e.getMessage() + "): " + pdf.getFileName());
+                skipped.add(pdf.getFileName() + "  -  " + e.getMessage());
             } catch (IOException e) {
                 System.err.println("SKIPPED (" + e + "): " + pdf.getFileName());
                 skipped.add(pdf.getFileName() + "  -  " + e);
@@ -731,6 +744,41 @@ public class InterestConsolidator {
         return p;
     }
 
+    /** Diagnostics for a PDF that yields (almost) no text: what does the file actually contain? */
+    private static void describePdf(PDDocument doc, String textSample) {
+        try {
+            StringBuilder sb = new StringBuilder("  PDF info: pages=" + doc.getNumberOfPages()
+                    + ", encrypted=" + doc.isEncrypted());
+            PDDocumentInformation info = doc.getDocumentInformation();
+            if (info != null) {
+                sb.append(", producer='").append(info.getProducer()).append("', creator='")
+                  .append(info.getCreator()).append("'");
+            }
+            if (doc.getNumberOfPages() > 0) {
+                PDPage page = doc.getPage(0);
+                PDResources res = page.getResources();
+                int fonts = 0, images = 0, xforms = 0;
+                if (res != null) {
+                    for (COSName n : res.getFontNames()) fonts++;
+                    for (COSName n : res.getXObjectNames()) {
+                        if (res.isImageXObject(n)) images++; else xforms++;
+                    }
+                }
+                sb.append(", page1: fonts=").append(fonts).append(", images=").append(images)
+                  .append(", other-objects=").append(xforms)
+                  .append(", annotations=").append(page.getAnnotations().size());
+            }
+            PDAcroForm form = doc.getDocumentCatalog().getAcroForm();
+            sb.append(", formFields=").append(form == null ? 0 : form.getFields().size());
+            System.err.println(sb);
+            String sample = textSample.replaceAll("\\s+", " ").trim();
+            if (sample.length() > 120) sample = sample.substring(0, 120);
+            System.err.println("  text sample: [" + sample + "]");
+        } catch (Throwable e) {
+            System.err.println("  (could not read PDF details: " + e + ")");
+        }
+    }
+
     private static void processPdf(Path pdf, Map<String, Account> accounts) throws IOException {
         String name = pdf.getFileName().toString();
         StringBuilder dump = new StringBuilder();
@@ -757,34 +805,30 @@ public class InterestConsolidator {
                 if (best.holder == null) best.holder = alt.holder;
                 chars = Math.max(chars, raw.replaceAll("\\s", "").length());
             }
+            if (chars < 50) describePdf(doc, text);
         }
 
         int format = best.format;
         List<String[]> rows = best.rows;
         String holder = best.holder;
-        String bank = bankLabel(format, name);
+        boolean noText = chars < 50;
 
-        boolean problem = rows.isEmpty() || holder == null;
-        if (holder == null) {
-            System.err.println("WARNING: no " + (format == 2 ? "'A/CS in the name of'" : "'Account holder name'")
-                    + " found in " + name + " - using file name as holder.");
-            holder = name;
+        if (noText) {
+            System.err.println("WARNING: " + name + " has almost no readable text (" + chars + " characters). "
+                    + "It is probably a scanned image or a picture of a page, so the layout cannot be detected "
+                    + "and its figures cannot be read (OCR would be needed).");
+        } else {
+            if (holder == null && !rows.isEmpty()) {
+                System.err.println("WARNING: no " + (format == 2 ? "'A/CS in the name of'" : "'Account holder name'")
+                        + " found in " + name + " - using file name as holder.");
+            }
+            if (rows.isEmpty()) {
+                System.err.println("WARNING: no table rows recognised in " + name + " (layout "
+                        + (format == 2 ? "2: account / interest paid / accrual / tax" : "1: account / interest / TDS") + ")");
+            }
         }
-        if (rows.isEmpty()) {
-            System.err.println("WARNING: no table rows recognised in " + name + " (layout "
-                    + (format == 2 ? "2: account / interest paid / accrual / tax" : "1: account / interest / TDS") + ")");
-        }
-        if (chars < 50) {
-            System.err.println("WARNING: almost no text could be extracted from " + name
-                    + " - it may be a scanned image (needs OCR) or use unreadable fonts.");
-        }
-        holder = normName(holder);
-        String aliased = aliases.get(holder);
-        if (aliased != null) holder = aliased;
 
-        if (format == 1) checkTotals(name, used, rows);
-        else checkTotals2(name, used, rows);
-        if (dumpText || problem) {
+        if (dumpText || rows.isEmpty() || holder == null) {
             Path dumpFile = Paths.get(System.getProperty("java.io.tmpdir"), name + ".extracted.txt");
             try {
                 Files.write(dumpFile, dump.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -792,6 +836,20 @@ public class InterestConsolidator {
             } catch (IOException ignored) { }
         }
 
+        if (rows.isEmpty()) {
+            // not counted as processed: it is listed as skipped so the totals are flagged as incomplete
+            throw new NoDataException(noText ? "no readable text - probably a scanned image (OCR needed)"
+                    : "no account rows recognised in this layout");
+        }
+
+        String bank = bankLabel(format, name);
+        if (holder == null) holder = name;
+        holder = normName(holder);
+        String aliased = aliases.get(holder);
+        if (aliased != null) holder = aliased;
+
+        if (format == 1) checkTotals(name, used, rows);
+        else checkTotals2(name, used, rows);
         for (String[] r : rows) {
             String acct = r[0].trim();
             BigDecimal interest = toAmount(r[1]);
